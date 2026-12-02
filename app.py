@@ -53,9 +53,17 @@ st.set_page_config(page_title="English AI Tutor", page_icon="📚", layout="cent
 # Open Google AI Studio -> your project -> "Rate limits" and write the REAL numbers
 # here (keep them a little BELOW the real ones).  rpm = per minute, rpd = per day.
 # A wrong/unavailable model name is simply skipped, it will not break the app.
+# Numbers checked 2 Dec 2026: the free tier gives 15 requests/minute and 500
+# requests/day for EACH Flash-Lite model, counted per project (extra keys in the
+# same project buy nothing). rpm stays at 12 on purpose, just under the real 15.
 MODEL_LIMITS = {
-    "gemini-3.5-flash-lite": {"rpm": 12, "rpd": 800},
-    "gemini-3.1-flash-lite": {"rpm": 12, "rpd": 800},
+    "gemini-3.5-flash-lite": {"rpm": 12, "rpd": 500},
+    "gemini-3.1-flash-lite": {"rpm": 12, "rpd": 500},
+    # gemini-2.5-flash is deprecated: since 1 Dec 2026 requests to this name are
+    # routed to gemini-3.5-flash-lite and billed at 3.5 Flash-Lite rates. Google
+    # publishes no free daily number for the 2.5 name, so the old 6/200 stays as a
+    # deliberately cautious figure. The cheaper gemini-2.5-flash-lite is only
+    # reachable from a project that already used 2.5 models, not from a new one.
     "gemini-2.5-flash": {"rpm": 6, "rpd": 200},
 }
 GENERATION_MODELS = list(MODEL_LIMITS)
@@ -1098,6 +1106,30 @@ def is_daily_quota_error(error):
     return "perday" in str(error).lower().replace(" ", "").replace("_", "")
 
 
+# ---- quota trace -----------------------------------------------------
+# A daily-quota 429 used to disappear: the model was marked exhausted and the app
+# moved on, so there was no way to see that the free allowance had run out, or why.
+# Keep the last few refusals here and show them on the admin page.
+QUOTA_EVENTS = []  # newest last
+QUOTA_EVENTS_MAX = 20
+
+
+def note_quota_event(model, error):
+    """Remember one daily-quota refusal: when, which model, which quota."""
+    text = str(error)
+    match = re.search(r"quota[_ ]?id[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_\-]+)", text, re.IGNORECASE)
+    event = {
+        "time": datetime.now(PACIFIC).strftime("%Y-%m-%d %H:%M:%S"),
+        "model": model,
+        "quota_id": match.group(1) if match else "unknown",
+        "error": text[:160].replace("\n", " "),
+    }
+    QUOTA_EVENTS.append(event)
+    del QUOTA_EVENTS[:-QUOTA_EVENTS_MAX]
+    print(f"[quota] {event['time']} {model} {event['quota_id']} {event['error']}")
+    return event
+
+
 def is_temporary_error(error):
     text = str(error).lower()
     return any(
@@ -1129,6 +1161,7 @@ def generate_text(contents, system, json_schema=None):
         except Exception as e:
             last_error = e
             if is_daily_quota_error(e):
+                note_quota_event(model, e)  # keep a trace of when the quota ran out
                 RT.mark_exhausted(model)  # this model is finished for today
             elif is_temporary_error(e):
                 RT.cool_down(model, 20)
@@ -2196,6 +2229,8 @@ def tab_settings():
         waits, rejected, hits = RT.waits, RT.rejected, RT.cache_hits
         saved_answers = len(RT.answers)
         saved_quizzes = sum(len(v) for v in RT.quizzes.values())
+        used_today = {m: RT.daily[m] for m in MODEL_LIMITS}
+        quota_events = list(QUOTA_EVENTS)
     st.dataframe(rows, hide_index=True)
     c1, c2, c3 = st.columns(3)
     c1.metric("Served from saved (free)", hits)
@@ -2205,6 +2240,21 @@ def tab_settings():
         "These counters restart when the app restarts. Real limits: Google AI Studio → your "
         "project → Rate limits. Put the real numbers in MODEL_LIMITS at the top of app.py."
     )
+
+    busiest = max(MODEL_LIMITS, key=lambda m: used_today[m] / MODEL_LIMITS[m]["rpd"])
+    busiest_line = (
+        f"Closest to its daily cap: {busiest} at "
+        f"{100 * used_today[busiest] / MODEL_LIMITS[busiest]['rpd']:.0f}% "
+        f"({used_today[busiest]} of {MODEL_LIMITS[busiest]['rpd']})."
+    )
+    if quota_events:
+        last = quota_events[-1]
+        st.warning(
+            f"{busiest_line} Daily quota was hit {len(quota_events)} time(s) since the app "
+            f"started, last on {last['model']} at {last['time']} ({last['quota_id']})."
+        )
+    else:
+        st.caption(f"{busiest_line} No daily-quota errors since the app started.")
     if st.button("🧹 Clear saved answers and quizzes"):
         with RT.lock:
             RT.answers.clear()
